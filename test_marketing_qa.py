@@ -44,6 +44,9 @@ class FinalMarketingQA(unittest.TestCase):
     self.assertEqual(int(fact[11]),r['sent']);self.assertEqual(int(fact[12]),r['delivered'])
    html=print_report(d).decode('utf8');table=html.split('<h2>Обычные запуски выбранного периода</h2>')[1].split('</tbody>')[0]
    self.assertEqual(re.findall(r'<td>(api:\d+)</td>',table),[r['key'] for r in d['rows']])
+   header_count=table.count('<th>')
+   for tr in re.findall(r'<tr>(.*?)</tr>',table,re.S):
+    if '<td>' in tr:self.assertEqual(tr.count('<td>'),header_count)
    self.assertIn('Отправка UTC+5',html);self.assertIn('CTR %',table)
    if mode in ('all','working','without'):self.assertIn('01.11.2026, 00:00',html)
    self.assertIn('вне KPI периода',html);self.assertIn('class="registration-totals"',html);self.assertNotIn('<aside>',html)
