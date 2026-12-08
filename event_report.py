@@ -1,0 +1,15 @@
+"""Printable aggregate event report; participant PII is intentionally omitted."""
+import html
+
+def render_event_report(e,generated_at):
+    esc=lambda x:html.escape(str(x if x is not None else '—'))
+    def pct(v):return '—' if v is None else f'{v:.2f}%'
+    def rate(a,b):return a/b*100 if a is not None and b else None
+    schedule=e.get('schedule') or {}
+    logistics=' · '.join(str(schedule.get(k,'')) for k in ('time','timezone','city','venue','review') if schedule.get(k))
+    c=e['conversion'];goal=e.get('goal_progress',{});out=e.get('outcomes',{})
+    metrics=[('Регистрации',e['registrations']),('План регистрации',goal.get('target')),('Выполнение плана',pct(goal.get('pct'))),('Посетили',e['attended']),('Лиды',out.get('leads')),('Сделки',out.get('deals')),('Общая база приглашений',c['invited']),('Зарегистрировались из общей базы',c['registered_from_invited']),('Конверсия общей базы',pct(c['rate'])),('Вне общей базы',c['registered_outside_invited'])]
+    rows=''.join('<tr><td>'+esc(k)+'</td><td>'+esc(v)+'</td></tr>' for k,v in metrics)
+    messages=''.join('<tr>'+''.join('<td>'+esc(v)+'</td>' for v in [m['title'],m['sent'],m['delivered'],pct(rate(m['opened'],m['delivered'])),pct(rate(m['clicked'],m['delivered'])),m['unsubscribed'],m['spam'],m['source'],m['source_at']])+'</tr>' for m in e['messages'])
+    sources=''.join('<tr><td>'+esc(r['name'])+'</td><td>'+esc(r['count'])+'</td></tr>' for r in e['sources'])
+    return f'''<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>ABRIS · {esc(e['title'])}</title><style>body{{font:14px/1.6 Arial;color:#193e58;max-width:1100px;margin:40px auto;padding:20px}}table{{width:100%;border-collapse:collapse;margin:20px 0}}td,th{{border-bottom:1px solid #dbe4ec;padding:10px;text-align:left}}th{{background:#eef5fa}}small,p{{color:#587184}}h1{{font-size:28px}}.metrics{{max-width:650px}}@media print{{body{{margin:0;padding:0}}tr{{break-inside:avoid}}}}</style></head><body><img src="/static/logo.png" width="100" alt="ABRIS"><h1>{esc(e['title'])}</h1><p>{esc(e['vendor'])} · Даты: {esc(', '.join(e['dates']) or 'Не заданы')}<br>{esc(logistics)}<br>Отчет сформирован: {esc(generated_at)} UTC<br>Списки регистрации: {esc(', '.join(map(str,e['registration_lists'])))}</p><h2>Результаты</h2><table class="metrics">{rows}</table><p>Конверсия базы — пересечение email общих списков и регистрации / уникальные email общей базы. Это не доказанная атрибуция клика. «—» — данные не подключены. План не придумывается автоматически.</p><h2>Источники регистраций</h2><table>{sources}</table><h2>Рассылки</h2><table><thead><tr><th>Письмо</th><th>Sent</th><th>Доставлено</th><th>OR</th><th>CTR</th><th>Отписки</th><th>Спам</th><th>Источник</th><th>Обновлено UTC</th></tr></thead><tbody>{messages}</tbody></table><p>API-кампании и XLSX-сценарии имеют разную свежесть. Почтовые счетчики не фильтруются по датам регистрации. Контакты участников в этот отчет не включены. Для сохранения PDF используйте печать браузера.</p></body></html>'''.encode()

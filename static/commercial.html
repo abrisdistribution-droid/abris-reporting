@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>ABRIS · Commercial Block</title>
+  <link rel="stylesheet" href="/static/style.css">
+  <script src="/static/commercial.js" defer></script>
+</head>
+<body>
+<header class="top"><b>ABRIS / Commercial Block</b><div><button id="refresh">Обновить экран</button><button id="logout">Выйти</button></div></header>
+<aside>
+  <img src="/static/logo.png" alt="ABRIS" width="108" height="89">
+  <div class="subtitle">Мероприятия и регистрации</div>
+  <nav><button id="navEvents" class="active">Лендинги и регистрации</button></nav>
+  <footer>Доступ по паролю<br>только на просмотр</footer>
+</aside>
+<main>
+  <div class="heading"><h1>Лендинги и регистрации</h1></div>
+  <p id="status" class="note" role="status">Загрузка…</p>
+  <section id="catalog">
+    <div class="filters">
+      <div class="actions" role="group" aria-label="Период мероприятий"><button type="button" data-landing-scope="all" aria-pressed="true">Все</button><button type="button" data-landing-scope="upcoming" aria-pressed="false">Ожидаются</button><button type="button" data-landing-scope="past" aria-pressed="false">Прошедшие</button><button type="button" data-landing-scope="undated" aria-pressed="false">Дата не указана</button></div><select id="scope" hidden aria-label="Период мероприятий"><option value="all">Все</option><option value="upcoming">Ожидаются</option><option value="past">Прошедшие</option><option value="undated">Дата не указана</option></select>
+    </div>
+    <div id="events" class="landing-cards"></div>
+  </section>
+  <article class="panel" id="detail" hidden>
+    <button id="backEvents" class="plain">‹ Лендинги и регистрации</button>
+    <h2 id="eventTitle" tabindex="-1"></h2>
+    <h3>Зарегистрированные участники</h3>
+    <div class="table-scroll">
+      <table>
+        <thead><tr><th>Имя</th><th>Email</th><th>Телефон</th><th>Компания</th><th>Должность</th><th>Регистрация UTC+5</th></tr></thead>
+        <tbody id="registered"></tbody>
+      </table>
+    </div>
+    <details>
+      <summary>Из списка приглашений без регистрации</summary>
+      <p id="unregisteredStatus"></p>
+      <ul id="unregistered"></ul>
+    </details>
+  </article>
+</main>
+</body>
+</html>
