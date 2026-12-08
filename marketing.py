@@ -11,7 +11,7 @@ TYPES = dict(invitation='Приглашение', reminder='Напоминани
 TESTS = dict(working='Рабочая', test='Тестовая', unclassified='Требует классификации')
 FORMULAS = dict(delivery_rate='Доставлено / отправлено × 100%', open_rate='read_unique / доставлено × 100%',
                 ctr='clicked_unique / доставлено × 100%', ctor='clicked_unique / read_unique × 100%',
-                unsubscribe_rate='Отписки / доставлено × 100%')
+                unsubscribe_rate='Отписки / доставлено × 100%', spam_rate='Жалобы / доставлено × 100%', bounce_rate='Подтверждённые возвраты доставки (hard + soft) / отправлено × 100%')
 from pathlib import Path
 CONFIRMED_GROUPS=json.loads((Path(__file__).parent/'mail_campaign_groups.json').read_text(encoding='utf8'))
 VERIFIED_MAIL_DATES=json.loads((Path(__file__).parent/'mail_event_dates.json').read_text(encoding='utf8'))
@@ -43,7 +43,7 @@ def measures(rows):
     out['rates'] = {}
     for label, numerator, denominator in [('delivery_rate','delivered','sent'), ('open_rate','opened','delivered'),
                                          ('ctr','clicked','delivered'), ('ctor','clicked','opened'),
-                                         ('unsubscribe_rate','unsubscribed','delivered')]:
+                                         ('unsubscribe_rate','unsubscribed','delivered'), ('spam_rate','spam','delivered'), ('bounce_rate','bounced','sent')]:
         paired = [r for r in rows if safe_count(r.get(numerator)) is not None and safe_count(r.get(denominator)) is not None]
         n = sum(r[numerator] for r in paired); d = sum(r[denominator] for r in paired)
         out['rates'][label] = dict(value=n/d*100 if d else None, known=len(paired), total=len(rows),
@@ -65,12 +65,14 @@ def period(filters, now):
         end=today.isoformat();start=(today.replace(day=1) if preset=='month' else today-timedelta(days={'today':0,'7':6,'30':29}[preset])).isoformat()
     return dict(start=start,end=end,timezone='UTC+5',preset=preset)
 
-def source_rows(store):
-    data=inventory(store,{'include_tests':True})
-    events=store.report(with_contacts=True)['events']
+def _source_rows(store):
+    events=store.report(with_contacts=True,include_tests=True)['events']
+    data=inventory(store,{'include_tests':True},events=events,compute_windows=False)
     for event in events:event['vendor']=event_vendor(event)
     event_map={e['id']:e for e in events}
+    from mail_classification import context,classify as test_classify
     with store.db() as db:
+        test_ctx=context(db)
         overrides={r['source_key']:json.loads(r['payload']) for r in db.execute('SELECT * FROM mail_classifications')}
         metadata={str(r['id']):json.loads(r['metadata']) for r in db.execute('SELECT id,metadata FROM campaigns')}
         list_names={str(r['id']):r['title'] for r in db.execute('SELECT id,title FROM lists')}
@@ -79,7 +81,8 @@ def source_rows(store):
         row=dict(raw); key=row['key']; manual=overrides.get(key,{})
         meta=metadata.get(row['id'],{}) if row['kind']=='api' else {}
         list_title=list_names.get(str(meta.get('list_id','')),'')
-        test='test' if str(meta.get('list_id',''))=='250' or re.search(r'\btest\b|\bтест(?:овая|овый)?\b',row['title']+' '+list_title+' '+(row.get('scenario_name') or ''),re.I) else 'unclassified'
+        test,reason=test_classify(meta,test_ctx,key,title=row['title'],scenario=row.get('scenario_name') or '')
+        row['test_reason']=reason
         row.update(list_id=meta.get('list_id'),list_title=list_title)
         row.update(communication_type=inferred_type(row['title']),test_status=test,campaign_group=None)
         if key in REVIEWED_MAIL_TYPES:row['communication_type']=REVIEWED_MAIL_TYPES[key]
@@ -123,6 +126,22 @@ def source_rows(store):
         rows.append(row)
     return rows,events,data['stages']
 
+# Cache expensive contact assembly; DB/WAL and evidence changes invalidate immediately.
+import threading,copy,time
+from collections import OrderedDict
+_source_cache=OrderedDict()
+_source_lock=threading.Lock()
+def source_rows(store):
+    paths=[Path(store.path),Path(str(store.path)+'-wal'),Path(__file__).with_name('test_audiences.json'),Path(__file__).with_name('test_recipient_evidence.json')]
+    signature=tuple((str(p.resolve()),p.stat().st_mtime_ns,p.stat().st_size) if p.exists() else (str(p),None,None) for p in paths)
+    with _source_lock:
+        found=_source_cache.get(signature)
+        if found and time.monotonic()-found[0]<30:return copy.deepcopy(found[1])
+        value=_source_rows(store)
+        _source_cache[signature]=(time.monotonic(),value)
+        while len(_source_cache)>2:_source_cache.popitem(last=False)
+        return copy.deepcopy(value)
+
 def report(store, filters=None, now=None):
     from model import date_local
     f=filters or {}; now=now or utcnow(); p=period(f,now)
@@ -156,19 +175,20 @@ def report(store, filters=None, now=None):
     for rows in (selected,history,undated):
         rows.sort(key=lambda r:r['key']);known=[r for r in rows if value(r) is not None];missing=[r for r in rows if value(r) is None]
         known.sort(key=value,reverse=direction=='desc');rows[:]=known+missing
-    groups=group_campaigns(selected);summary=measures(selected)
-    historical_metrics=measures(history)
+    kpi_rows=[r for r in selected if r['test_status']!='test']
+    groups=group_campaigns(kpi_rows);summary=measures(kpi_rows)
+    historical_metrics=measures([r for r in history if r['test_status']!='test'])
     for name in FORMULAS:
         historical_metrics[name]=None
         historical_metrics['rates'][name]['value']=None
         historical_metrics['rates'][name]['unavailable_reason']='Уникальность счетчиков XLSX не подтверждена'
-    summary.update(campaigns=len(groups),launches=len(selected))
+    summary.update(campaigns=len(groups),launches=len(kpi_rows))
     days={}
-    for r in selected: days.setdefault(date_local(r['sent_at']),[]).append(r)
+    for r in kpi_rows: days.setdefault(date_local(r['sent_at']),[]).append(r)
     activity=[dict(day=d,launches=len(rows),metrics=measures(rows)) for d,rows in sorted(days.items())]
     event_rows=[]
     for e in events:
-        linked=[r for r in selected if e['id'] in r['event_ids']]
+        linked=[r for r in kpi_rows if e['id'] in r['event_ids']]
         if f.get('event') and e['id']!=f['event']: continue
         if f.get('vendor') and f['vendor'] not in (vendors(e['title']) or [e['vendor']]):continue
         if f.get('country') and f['country'] not in e.get('regions',[]):continue
@@ -195,7 +215,7 @@ def report(store, filters=None, now=None):
         if not f.get('event') or event['id']!=f['event']: continue
         sends={}
         for row in all_rows:
-            if row['kind']=='api' and event['id'] in row['event_ids'] and row['sent_at'] and row['sent_at']<=now:
+            if row['kind']=='api' and row['test_status']!='test' and event['id'] in row['event_ids'] and row['sent_at'] and row['sent_at']<=now:
                 sends.setdefault(row['sent_at'],[]).append(row)
         times=sorted(sends)
         for i,start in enumerate(times):
@@ -207,7 +227,7 @@ def report(store, filters=None, now=None):
                 stages.append(dict(key=row['key'],title=row['title'],sent_at=start,until=end,simultaneous=len(sends[start]),
                     registrations_in_window=len(contacts) if event['registrations'] is not None else None,
                     attributed_in_window=len(attributed) if event['registrations'] is not None else None))
-    return dict(generated_at=now,period=p,filters=f,types=TYPES,test_statuses=TESTS,summary=summary,rows=selected,
+    return dict(generated_at=now,period=p,filters=f,types=TYPES,test_statuses=TESTS,summary=summary,rows=selected,kpi_scope='real_only',excluded_tests=sum(r['test_status']=='test' for r in selected),
                 campaign_groups=groups,history=dict(rows=history,metrics=historical_metrics,
                 scenarios=len({r['scenario_id'] for r in history}),blocks=len(history),launches=None),
                 undated=undated,events=event_rows,registration_summary=registration_summary,activity=activity,stages=[s for s in stages if s['key'] in keys],
@@ -247,14 +267,14 @@ def export_csv(data):
     line(['Период UTC+5',data['period']['start'],data['period']['end']]);line(['Сформирован UTC',data['generated_at']])
     line(['Фильтры',json.dumps(data['filters'],ensure_ascii=False,sort_keys=True)]);line(['API',data['source_dates']['api']['latest'],'XLSX',data['source_dates']['scenario']['latest']])
     line(['Накопительные регистрации · не за период отправок',data['registration_summary']['total'],'Уникальные email',data['registration_summary']['unique'],data['registration_summary']['unique_basis']])
-    line(['Раздел','ID источника','Дата отправки UTC+5','Дата начала ивента','Название','Тип','Источник','Мероприятие','Вендор','Тест','Подтвержденная группа','Отправлено','Доставлено','Открытия','Клики','Отписки','Спам','DR %','OR %','CTR %','Полнота / примечания','Регистрации ивента · накопительно'])
+    line(['Раздел','ID источника','Дата отправки UTC+5','Дата начала ивента','Название','Тип','Источник','Мероприятие','Вендор','Тест','Подтвержденная группа','Отправлено','Доставлено','Открытия','Клики','Отписки','Спам','DR %','OR %','CTR %','Полнота / примечания','Регистрации ивента · накопительно','Возвраты доставки (hard + soft)','Bounce Rate %','Отписки %','Жалобы %'])
     for section,rows in [('Период API',data['rows']),('Исторические XLSX',data['history']['rows']),('Без даты API',data['undated'])]:
         for r in rows:
             line([section,r['key'],sent_local(r['sent_at']),r.get('event_start'),r['title'],TYPES[r['communication_type']],r['kind'],', '.join(e['title'] for e in r['events']),', '.join(r['vendors']),TESTS[r['test_status']],r.get('campaign_group'),
                   *[r.get(k) for k in ('sent','delivered','opened','clicked','unsubscribed','spam')],
                   *[r.get('rates',{}).get(k,{}).get('value') for k in ('delivery_rate','open_rate','ctr')],
                   'Неизвестно: '+', '.join(k for k in METRICS if r.get(k) is None)+'; '+('; '.join(r['issues']))+(' Снимок '+str(r['period']) if r['kind']=='scenario' else ''),
-                  '; '.join(e['title']+': '+str(e['registrations'] if e['registrations'] is not None else 'Не подключено') for e in r['events'])])
+                  '; '.join(e['title']+': '+str(e['registrations'] if e['registrations'] is not None else 'Не подключено') for e in r['events']),r.get('bounced'),*[r.get('rates',{}).get(k,{}).get('value') for k in ('bounce_rate','unsubscribe_rate','spam_rate')]])
     line([])
     line(['Регистрации по мероприятиям · текущие итоги, не атрибуция рассылкам'])
     line(['Дата начала ивента','Мероприятие','Вендор','Регистрации','Список Selzy','Запуски API в срезе'])
@@ -280,6 +300,6 @@ def print_report(data):
             '<p>'+rates+'</p><p>Фильтры: '+e(json.dumps(data['filters'],ensure_ascii=False))+'</p>'
             '<p>API получено: '+e(data['source_dates']['api']['latest'])+' · XLSX получено: '+e(data['source_dates']['scenario']['latest'])+'</p>'
             '<p>Ctrl+P → Сохранить как PDF. Проценты по запускам с обоими известными счетчиками. Покрытие указано в скобках.</p>'
-            '<h2>Обычные запуски выбранного периода</h2><table><thead><tr>'+''.join('<th>'+e(v)+'</th>' for v in ['Отправка UTC+5','Дата начала ивента','Название','ID','Тип','Тест','Мероприятие','Отправлено','Доставлено','Открытия','Клики','DR %','OR %','CTR %','Отписки','Спам','Регистрации ивента · накопительно'])+'</tr></thead><tbody>'+rows+'</tbody></table>'
+            '<h2>Обычные запуски выбранного периода</h2><table><thead><tr>'+''.join('<th>'+e(v)+'</th>' for v in ['Отправка UTC+5','Дата начала ивента','Название','ID','Тип','Тест','Мероприятие','Отправлено','Доставлено','Открытия','Клики','DR %','OR %','CTR %','Отписки','Спам','Регистрации ивента · накопительно','Возвраты доставки (hard + soft)','Bounce Rate %','Отписки %','Жалобы %'])+'</tr></thead><tbody>'+rows+'</tbody></table>'
             '<h2>Исторические XLSX · исключены из KPI периода</h2><p>Срабатывания без дат. Уникальность счетчиков не подтверждена.</p><table><thead><tr>'+''.join('<th>'+e(v)+'</th>' for v in ['Сценарий','ID','Письмо','Период снимка','Получен UTC','Отправлено','Доставлено'])+'</tr></thead><tbody>'+history+'</tbody></table>'
             '<h2>Регистрации по всем мероприятиям</h2><p>Текущие итоги списков регистрации. Это не атрибуция письмам и не регистрации только за выбранный период отправок.</p><table><thead><tr>'+''.join('<th>'+e(v)+'</th>' for v in ['Дата начала','Мероприятие','Вендор','Регистрации','Списки Selzy'])+'</tr></thead><tbody>'+event_results+'</tbody></table></body></html>').encode('utf8')

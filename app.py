@@ -231,9 +231,11 @@ def route(environ):
         return json_response(report)
     if method=='GET' and path=='/api/campaigns':
         with store.db() as db:
+            from mail_classification import context
+            test_ctx=context(db)
             rows=[dict(metadata=json.loads(r['metadata']),stats=json.loads(r['stats']) if r['stats'] else None,stats_at=r['stats_at'],delivery=store.delivery_fields(db,r['id'],json.loads(r['stats']).get('sent',0)) if r['stats'] else {}) for r in db.execute('SELECT * FROM campaigns ORDER BY id DESC')]
-        excluded=sum(excluded_test_campaign(r['metadata']) for r in rows)
-        return json_response({'campaigns':[r for r in rows if not excluded_test_campaign(r['metadata'])],'excluded_test_campaigns':excluded,'exclusion_rule':{'list_id':250,'title':'тест Еркин почты'}})
+        excluded=sum(excluded_test_campaign(r['metadata'],test_ctx) for r in rows)
+        return json_response({'campaigns':[r for r in rows if not excluded_test_campaign(r['metadata'],test_ctx)],'excluded_test_campaigns':excluded,'exclusion_rule':{'description':'Подтверждённые тестовые аудитории, явные тестовые названия и ручные отметки; смешанные аудитории и размер отправки не являются основанием','manual_override':True}})
     if method=='GET' and path=='/api/registrations':
         if not filters.get('event'):raise HTTPError(400,'Выберите мероприятие')
         data=store.report(filters,with_contacts=True)
@@ -357,6 +359,12 @@ def application(environ,start_response):
     except ValueError as e:status,mime,body,extra=json_response({'error':str(e)[:200]},400)
     except Exception:status,mime,body,extra=json_response({'error':'Внутренняя ошибка сервера'},500)
     phrases={200:'OK',201:'Created',202:'Accepted',303:'See Other',400:'Bad Request',401:'Unauthorized',403:'Forbidden',404:'Not Found',413:'Payload Too Large',415:'Unsupported Media Type',429:'Too Many Requests',500:'Internal Server Error',503:'Service Unavailable'}
+    # Compress large report payloads; browsers transparently decode them.
+    import gzip
+    encodings=[part.strip().lower() for part in environ.get('HTTP_ACCEPT_ENCODING','').split(',')]
+    accepts_gzip=any(part.split(';')[0].strip()=='gzip' and not re.search(r';\s*q=0(?:\.0*)?$',part) for part in encodings)
+    if accepts_gzip and len(body)>2048 and (mime.startswith('application/json') or 'javascript' in mime or mime.startswith('text/css')):
+        body=gzip.compress(body,compresslevel=4);extra=extra+[('Content-Encoding','gzip'),('Vary','Accept-Encoding')]
     headers=[('Content-Type',mime),('Content-Length',str(len(body))),('Cache-Control','no-store, private'),('X-Content-Type-Options','nosniff'),('X-Frame-Options','DENY'),('Referrer-Policy','same-origin'),('X-Robots-Tag','noindex, nofollow, noarchive'),('Content-Security-Policy',"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"),('Permissions-Policy','camera=(), microphone=(), geolocation=()')]+extra
     if os.getenv('ALLOW_HTTP_LOCAL')!='1':headers.append(('Strict-Transport-Security','max-age=31536000'))
     start_response(str(status)+' '+phrases.get(status,'Error'),headers);return [body]

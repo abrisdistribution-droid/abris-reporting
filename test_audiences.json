@@ -1,0 +1,9 @@
+{
+  "confirmed_list_ids": [
+    "250",
+    "334"
+  ],
+  "test_emails": [],
+  "reviewed_audience_hashes": [],
+  "source": "Configure privately from confirmed test audiences; never infer from audience size."
+}

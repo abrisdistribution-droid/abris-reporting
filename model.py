@@ -22,9 +22,8 @@ COUNTRIES={'казахстан':'Казахстан','kazakhstan':'Казахс�
 def clean(v):return str(v or '').strip()
 def email_key(v):return clean(v).casefold()
 
-def excluded_test_campaign(metadata):
-    # Owner-confirmed test audience. Never exclude real campaigns by email or small size.
-    return str(metadata.get('list_id','')).strip()=='250'
+from mail_classification import excluded as excluded_test_campaign, context as test_context
+
 def vendor_of(title):
     for pattern,name in [(r'forti','Fortinet'),(r'lenovo','Lenovo'),(r'ibm','IBM'),(r'cisco|ccna','Cisco'),(r'hpe|aruba|morpheus','HPE'),(r'huawei','Huawei'),(r'xfusion','xFusion')]:
         if re.search(pattern,title,re.I):return name
@@ -213,13 +212,15 @@ class Store:
         row=db.execute('SELECT * FROM delivery_summaries WHERE campaign_id=?',(cid,)).fetchone()
         if not row:return dict(errors=None,bounce=None)
         d=json.loads(row['payload']);counts=d['status_counts'];errors=sum(n for k,n in counts.items() if k.startswith('err_'))
-        hard={'err_user_unknown','err_user_inactive','err_mailbox_discarded'}
-        known_non_bounce={'ok_sent','ok_delivered','ok_read','ok_link_visited','ok_unsubscribed','ok_spam_folder','ok_fbl','ok_spam','not_sent','err_will_retry','err_resend'}
-        complete=d['recipients']==sent and set(counts).issubset(hard|known_non_bounce) and not set(counts).intersection({'ok_sent','not_sent','err_will_retry','err_resend'})
-        bounced=sum(counts.get(k,0) for k in hard)
-        return dict(errors=errors,bounce=bounced/sent*100 if complete and sent else None,delivery_status_counts=counts,delivery_source_at=row['source_at'],confirmed_hard_bounces=bounced,delivery_classification_complete=complete)
+        hard={'err_user_unknown','err_user_inactive','err_mailbox_discarded','err_domain_inactive'}
+        bounce_statuses=hard|{'err_mailbox_full','err_destination_misconfigured','err_spam_rejected','err_too_large','err_giveup','err_spam_may_retry','err_delivery_failed'}
+        known_non_bounce={'ok_sent','ok_delivered','ok_read','ok_link_visited','ok_unsubscribed','ok_spam_folder','ok_fbl','ok_spam','not_sent','err_will_retry','err_resend','err_internal','err_unsubscribed','err_skip_letter','err_not_available','err_unreachable','skip_dup_unreachable','skip_dup_temp_unreachable','skip_dup_mailbox_full'}
+        complete=d['recipients']==sent and set(counts).issubset(bounce_statuses|known_non_bounce) and not set(counts).intersection({'ok_sent','not_sent','err_will_retry','err_resend'})
+        bounced=sum(counts.get(k,0) for k in bounce_statuses)
+        return dict(errors=errors,bounced=bounced if complete else None,bounce=bounced/sent*100 if complete and sent else None,delivery_status_counts=counts,delivery_source_at=row['source_at'],confirmed_hard_bounces=sum(counts.get(k,0) for k in hard),delivery_classification_complete=complete)
 
-    def event_data(self,db,e):
+    def event_data(self,db,e,test_ctx=None,include_tests=False):
+        test_ctx=test_ctx or test_context(db)
         e=dict(e)
         e['show_in_landings']=bool(db.execute('SELECT 1 FROM meta WHERE key=?',('show_in_landings:'+e['id'],)).fetchone())
         regions=db.execute('SELECT value FROM meta WHERE key=?',('event_regions:'+e['id'],)).fetchone()
@@ -254,15 +255,16 @@ class Store:
             row=db.execute('SELECT * FROM scenarios WHERE id=?',(sid,)).fetchone()
             if not row:continue
             payload=json.loads(row['payload'])
-            e['scenarios'].append(dict(id=sid,name=payload.get('name',sid),source_at=row['source_at'],period=payload.get('_period','20.09–20.10.2026'),email_blocks=sum(b.get('type')=='email.message' for b in payload['blocks'])))
+            e['scenarios'].append(dict(id=sid,name=payload.get('name',sid),source_at=row['source_at'],period=payload.get('_period','20.09–20.10.2026'),email_blocks=sum(b.get('type')=='email.message' and (include_tests or not excluded_test_campaign({},test_ctx,'scenario:'+sid+':'+b['id'],title=b.get('details') or b.get('name',''),scenario=payload.get('name',''))) for b in payload['blocks'])))
             for b in payload['blocks']:
                 if b.get('type')!='email.message':continue
+                if not include_tests and excluded_test_campaign({},test_ctx,'scenario:'+sid+':'+b['id'],title=b.get('details') or b.get('name',''),scenario=payload.get('name','')):continue
                 if any(m['id']==b['id'] and m.get('scenario_id')==sid for m in messages):continue
                 label=(b.get('details') or '')+' '+b['name'];role='invitation' if re.search('приглаш|регистрация открыта|успейте зарегистрироваться',label,re.I) else 'confirmation' if re.search('подтвержден|подтверждение|вы зарегистрированы',label,re.I) else 'support' if re.search('персональное|через .*нач|начало через',label,re.I) else 'unclassified'
                 s=b['statuses'];messages.append(dict(id=b['id'],title=b.get('details') or b['name'],role=role,source='scenario_xlsx',source_at=row['source_at'],period=payload.get('_period','20.09–20.10.2026'),sent=s.get('ok_sent'),delivered=s.get('ok_delivered'),opened=s.get('ok_read'),clicked=s.get('ok_link_visited'),errors=s.get('error'),unsubscribed=None,spam=None,bounce=None,raw_statuses=s,scenario_id=sid,scenario_name=payload.get('name',sid)))
         for cid in e['campaign_ids']:
             row=db.execute('SELECT * FROM campaigns WHERE id=?',(cid,)).fetchone()
-            if row and excluded_test_campaign(json.loads(row['metadata'])):continue
+            if row and not include_tests and excluded_test_campaign(json.loads(row['metadata']),test_ctx,'api:'+str(cid)):continue
             if row:
                 c=json.loads(row['metadata']);s=json.loads(row['stats']) if row['stats'] else {};messages.append(dict(id=str(cid),title=c['subject'],role='unclassified',source='campaign_api',source_at=row['stats_at'],period='Накопительно с '+(date_local(c['start_time']) or '—'),sent=s.get('sent'),delivered=s.get('delivered'),opened=s.get('read_unique'),clicked=s.get('clicked_unique'),errors=None,unsubscribed=s.get('unsubscribed'),spam=s.get('spam'),bounce=None))
                 messages[-1].update(self.delivery_fields(db,cid,s.get('sent')))
@@ -281,13 +283,14 @@ class Store:
         e['source_title']=e['title']
         e['messages']=messages;return e
 
-    def report(self,filters=None,with_contacts=False):
+    def report(self,filters=None,with_contacts=False,include_tests=False):
         f=filters or {};now=datetime.now(timezone.utc);results=[];unique_people=set()
         with self.db() as db:setting=db.execute("SELECT value FROM meta WHERE key='sync_interval'").fetchone()
         stale_after=max(1800,2*int(setting[0] if setting else os.getenv('SYNC_INTERVAL_SECONDS','900')))
         with self.db() as db:
+            test_ctx=test_context(db)
             for row in db.execute('SELECT * FROM events WHERE enabled=1 ORDER BY title'):
-                e=self.event_data(db,row)
+                e=self.event_data(db,row,test_ctx,include_tests)
                 e['event_phase']=event_phase(e['dates'])
                 e['reporting_eligible']=bool(e['landing_page'] and e['dates'] and max(e['dates'])>=REPORTING_START)
                 e['reporting_undated']=bool(e['landing_page'] and not e['dates'])
@@ -335,9 +338,9 @@ class Store:
                 results.append(e)
             run=db.execute('SELECT * FROM runs ORDER BY id DESC LIMIT 1').fetchone()
             last_success=db.execute("SELECT finished_at FROM runs WHERE status='completed' ORDER BY id DESC LIMIT 1").fetchone()
-            included=[r for r in db.execute('SELECT metadata,stats FROM campaigns') if not excluded_test_campaign(json.loads(r['metadata']))]
+            included=[r for r in db.execute('SELECT id,metadata,stats FROM campaigns') if include_tests or not excluded_test_campaign(json.loads(r['metadata']),test_ctx,'api:'+str(r['id']))]
             campaign_counts=(len(included),sum(r['stats'] is not None for r in included))
-        return dict(generated_at=utcnow(),events=results,summary={'registrations':sum(e['registrations'] or 0 for e in results),'unique_people':len(unique_people),'events_with_counts':sum(e['registrations'] is not None for e in results),'events_without_counts':sum(e['registrations'] is None for e in results)},filters=f,sync=dict(run) if run else None,last_complete_sync=last_success[0] if last_success else None,interval_seconds=int(os.getenv('SYNC_INTERVAL_SECONDS','900')),coverage={'campaigns':campaign_counts[0],'campaigns_with_stats':campaign_counts[1]},definitions={'registration_identity':'email.strip().casefold() внутри мероприятия; +алиасы не объединяются','tests':'Автоисключение выключено по решению владельца','sources':'Только фактические поля источника; название списка не выдается за источник перехода','scenario_metrics':'Снимок XLSX; не обновляется API-сборщиком автоматически','date_filter':'Даты регистрации в UTC+5; записи без фактической даты не входят в ограниченный по датам срез'})
+        return dict(generated_at=utcnow(),events=results,summary={'registrations':sum(e['registrations'] or 0 for e in results),'unique_people':len(unique_people),'events_with_counts':sum(e['registrations'] is not None for e in results),'events_without_counts':sum(e['registrations'] is None for e in results)},filters=f,sync=dict(run) if run else None,last_complete_sync=last_success[0] if last_success else None,interval_seconds=int(os.getenv('SYNC_INTERVAL_SECONDS','900')),coverage={'campaigns':campaign_counts[0],'campaigns_with_stats':campaign_counts[1]},definitions={'registration_identity':'email.strip().casefold() внутри мероприятия; +алиасы не объединяются','tests':'TEST исключены: подтверждённые тестовые аудитории, явные названия и ручные отметки; размер аудитории не используется','sources':'Только фактические поля источника; название списка не выдается за источник перехода','scenario_metrics':'Снимок XLSX; не обновляется API-сборщиком автоматически','date_filter':'Даты регистрации в UTC+5; записи без фактической даты не входят в ограниченный по датам срез'})
 
     def commercial(self,event_id):
         events=[]

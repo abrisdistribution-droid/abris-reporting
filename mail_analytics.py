@@ -3,7 +3,7 @@ import json
 from datetime import datetime,timezone
 from integration import utcnow
 
-METRICS=('sent','delivered','opened','clicked','unsubscribed','spam','errors')
+METRICS=('sent','delivered','opened','clicked','unsubscribed','spam','errors','bounced')
 def group_campaigns(rows):
     """Only stable IDs or an explicit owner-confirmed group; never fuzzy titles."""
     groups={}
@@ -22,23 +22,26 @@ def totals(rows):
         out[label]=out[a]/out[b]*100 if out[a] is not None and out[b] else None
     return out
 
-def report(store,filters=None):
+def report(store,filters=None,events=None,compute_windows=True):
     from model import excluded_test_campaign,date_utc,date_local
-    f=filters or {};events=store.report(with_contacts=True)['events'];rows={};now=utcnow()
+    f=filters or {};events=events if events is not None else store.report(with_contacts=True,include_tests=bool(f.get('include_tests')))['events'];rows={};now=utcnow()
+    from mail_classification import context
     with store.db() as db:
+        test_ctx=context(db)
         for r in db.execute('SELECT * FROM campaigns'):
             c=json.loads(r['metadata']);s=json.loads(r['stats']) if r['stats'] else {}
-            if excluded_test_campaign(c) and not f.get('include_tests'):continue
+            if excluded_test_campaign(c,test_ctx,'api:'+str(r['id'])) and not f.get('include_tests'):continue
             # Drafts are not launches. A sent counter or an explicit sending status is evidence.
             if not (s.get('sent',0)>0 or c.get('status') in ('completed','analysed','started','in_progress','sending')):continue
             key='api:'+str(r['id']);delivery=store.delivery_fields(db,r['id'],s.get('sent'))
             audience_matches=[e['id'] for e in events if str(c.get('list_id')) in {str(x) for x in e['invitation_lists']}]
-            rows[key]=dict(key=key,id=str(r['id']),kind='api',title=c.get('subject') or 'Без темы',event_ids=audience_matches if len(audience_matches)==1 else [],binding='exact_invitation_list' if len(audience_matches)==1 else None,sent_at=date_utc(c.get('start_time')),source_at=r['stats_at'],period=None,role='unclassified',sent=s.get('sent'),delivered=s.get('delivered'),opened=s.get('read_unique'),clicked=s.get('clicked_unique'),unsubscribed=s.get('unsubscribed'),spam=s.get('spam'),errors=delivery.get('errors'),bounce=delivery.get('bounce'),delivery_source_at=delivery.get('delivery_source_at'))
+            rows[key]=dict(key=key,id=str(r['id']),kind='api',title=c.get('subject') or 'Без темы',event_ids=audience_matches if len(audience_matches)==1 else [],binding='exact_invitation_list' if len(audience_matches)==1 else None,sent_at=date_utc(c.get('start_time')),source_at=r['stats_at'],period=None,role='unclassified',sent=s.get('sent'),delivered=s.get('delivered'),opened=s.get('read_unique'),clicked=s.get('clicked_unique'),unsubscribed=s.get('unsubscribed'),spam=s.get('spam'),errors=delivery.get('errors'),bounce=delivery.get('bounce'),bounced=delivery.get('bounced'),delivery_source_at=delivery.get('delivery_source_at'))
         for r in db.execute('SELECT * FROM scenarios'):
             p=json.loads(r['payload'])
             for b in p.get('blocks',[]):
                 if b.get('type')!='email.message':continue
                 key='scenario:'+r['id']+':'+b['id'];s=b.get('statuses',{})
+                if not f.get('include_tests') and excluded_test_campaign({},test_ctx,key,title=b.get('details') or b.get('name',''),scenario=p.get('name','')):continue
                 rows[key]=dict(key=key,id=b['id'],scenario_id=r['id'],scenario_name=p.get('name'),kind='scenario',title=b.get('details') or b.get('name'),event_ids=[],sent_at=None,source_at=r['source_at'],period=p.get('_period'),role='unclassified',sent=s.get('ok_sent'),delivered=s.get('ok_delivered'),opened=s.get('ok_read'),clicked=s.get('ok_link_visited'),errors=s.get('error'),unsubscribed=None,spam=None)
     for e in events:
         for m in e['messages']:
@@ -57,7 +60,7 @@ def report(store,filters=None):
         selected.append(r)
     selected.sort(key=lambda r:(r['sent_at'] or '',r['key']),reverse=True)
     stages=[]
-    for e in events:
+    for e in events if compute_windows else []:
         if f.get('event') and e['id']!=f['event']:continue
         mail=sorted([r for r in rows.values() if e['id'] in r['event_ids'] and r['kind']=='api' and r['sent_at'] and r['sent_at']<=now],key=lambda r:(r['sent_at'],r['key']))
         groups={}

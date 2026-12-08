@@ -45,3 +45,16 @@ python -m unittest discover -v
 ## Перенос на другую платформу
 
 Нужны Docker, постоянный каталог `DATA_DIR`, переменные окружения и HTTPS. Контейнер слушает `PORT` (по умолчанию 8080). Секреты передавайте через настройки хостинга; данные и закрытые конфиги — через личную резервную копию.
+
+
+## Email Dashboard · TEST classification (2026-12-08)
+
+The overview defaults to real sends. Three filters let reviewers inspect real, test, or all sends. Main KPIs and charts exclude TEST in every mode; test rows are retained for inspection/export. Owners can change the test status in expanded campaign details. Overrides live in SQLite `mail_classifications`, survive synchronization, and take precedence over automatic evidence.
+
+Automatic rules use explicit test names, confirmed test-only lists, and complete recipient reports matched against privately reviewed test audiences. Mixed lists and small sends are not automatically tests. Private `test_audiences.json` and `test_recipient_evidence.json` contain deployment-specific evidence; public files are sanitized placeholders. Keep their populated copies with the private migration backup.
+
+DR = delivered/sent; OR = read_unique/delivered; CTR = clicked_unique/delivered; unsubscribe/spam rates = respective count/delivered. Bounce Rate uses confirmed hard and soft delivery failures from complete terminal delivery reports; internal errors, skips, pending and unknown statuses are not silently treated as bounces. Missing values and partial coverage remain visible. Percentages aggregate paired counters, never average individual rates. Source: [Selzy API statistics](https://selzy.com/en/support/api/statistics/get-campaign-common-stats/) and [delivery statuses](https://selzy.com/en/support/reports/delivery-report/).
+
+Report assembly caches invalidate on SQLite/WAL/evidence changes. Large JSON responses use gzip; stale searches are cancelled; result rows are shown in batches of 50 while exports retain the complete filtered set.
+
+Validation: `python3 -m unittest -q test_marketing_qa test_people test_dashboard_tests test_http_qa` and `node --check static/overview.js`.

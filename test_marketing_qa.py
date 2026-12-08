@@ -27,14 +27,14 @@ class FinalMarketingQA(unittest.TestCase):
   for mode in ['all','working','test','without','unclassified']:
    d=self.data(mode);s=d['summary']
    for k in ['sent','delivered','opened','clicked','unsubscribed','spam']:
-    self.assertEqual(s[k],sum(r[k] for r in d['rows']))
-    self.assertEqual(s[k],sum(day['metrics'][k] for day in d['activity']))
-   self.assertAlmostEqual(s['rates']['open_rate']['value'],s['opened']/s['delivered']*100)
-   self.assertAlmostEqual(s['rates']['ctr']['value'],s['clicked']/s['delivered']*100)
+    self.assertEqual(s[k],sum(r[k] for r in d['rows'] if r['test_status']!='test') if s['launches'] else None)
+    self.assertEqual(s[k],sum(day['metrics'][k] for day in d['activity']) if s['launches'] else None)
+   if s['delivered']:self.assertAlmostEqual(s['rates']['open_rate']['value'],s['opened']/s['delivered']*100)
+   if s['delivered']:self.assertAlmostEqual(s['rates']['ctr']['value'],s['clicked']/s['delivered']*100)
  def test_repeated_sync_does_not_duplicate_api_ids(self):
   self.store.save_campaigns([dict(id=902,subject='Synthetic 902 corrected',start_time='2026-10-31T19:00:00Z',status='completed',list_id=999999)])
   d=self.data();self.assertEqual(len(d['rows']),3);self.assertEqual(len({r['id'] for r in d['rows']}),3)
-  self.assertEqual(d['summary']['launches'],3)
+  self.assertEqual(d['summary']['launches'],2)
  def test_exports_match_modes_filters_ids_values_and_local_clock(self):
   for mode in ['all','without','working','test','unclassified']:
    d=self.data(mode);rows=list(csv.reader(io.StringIO(export_csv(d).decode('utf-8-sig')),delimiter=';'))
